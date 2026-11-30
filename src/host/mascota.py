@@ -1,5 +1,16 @@
 from PIL import Image
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -26,6 +37,12 @@ from rutas import ASSETS
 ALTO_MASCOTA = 300      # alto en pantalla del personaje (px)
 MARGEN = 12             # separación respecto a la esquina inferior izquierda
 
+# Interacción con el mouse
+ZONA_OREJAS = 0.30      # fracción superior del personaje que se puede agarrar
+UMBRAL_ALFA = 40        # opacidad mínima para contar como "tocar al personaje"
+UMBRAL_ARRASTRE = 6     # px de movimiento para que sea arrastre y no clic
+TOLERANCIA_SUELO = 4    # px de margen para considerar que ya está en el suelo
+
 # Globo de diálogo (lo dibuja el código; los PNG no lo incluyen)
 COLOR_TEXTO = "#BF5FFF"         # morado
 COLOR_FONDO = (0, 0, 0, 200)    # negro semitransparente: (R, G, B, alfa 0-255)
@@ -42,7 +59,7 @@ BURBUJA_Y = 0.10                # altura del globo: 0 = arriba, 1 = abajo
 LOGIN_ANCHO = 230
 LOGIN_ALTO = 108
 
-# Imagen de cada estado (carpeta assets/)
+# Imágenes obligatorias (carpeta assets/)
 ARCHIVOS = {
     "reposo": "reposo.png",
     "login": "login.png",
@@ -50,6 +67,12 @@ ARCHIVOS = {
     "respondiendo": "respondiendo.png",
     "no_entendi": "no_entendi.png",
     "error": "error.png",
+}
+# Imágenes opcionales: si falta alguna se usa reposo.png en su lugar
+ARCHIVOS_OPCIONALES = {
+    "escuchando": "escuchando.png",
+    "agarrado": "agarrado.png",
+    "caida": "caida.png",
 }
 # -------------------------------------------------------------------------
 
@@ -65,12 +88,16 @@ def _leer_lienzo(ruta):
 class Mascota(QWidget):
     login_exitoso = Signal()
     login_fallido = Signal()
+    clic = Signal()                    # clic sobre el personaje (abrir chat)
+    interrumpida = Signal()            # la agarraron: cancelar lo que esté haciendo
+    microfono_alternado = Signal(bool)
 
     _FLAGS = Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value
 
     def __init__(self):
         super().__init__()
         self._pixmaps = {}
+        self._imagenes = {}
         self._estado = "reposo"
         self._texto = ""
         self._texto_ajuste = ""
@@ -79,12 +106,23 @@ class Mascota(QWidget):
         self._x_burbuja = 0
         self._y_burbuja = 0
 
+        self._interactiva = False
+        self._mic_activo = True
+        self._arrastrando = False
+        self._anclada = False
+        self._press_global = None
+        self._press_ventana = QPoint()
+        self._press_en_orejas = False
+        self._press_en_cuerpo = False
+        self._menu_pendiente = False
+
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
 
         self._cargar_imagenes()
         self._crear_login()
@@ -94,6 +132,11 @@ class Mascota(QWidget):
         self._timer_reposo = QTimer(self)
         self._timer_reposo.setSingleShot(True)
         self._timer_reposo.timeout.connect(self.reposo)
+
+        # Caída con rebote
+        self._anim = QPropertyAnimation(self, b"pos", self)
+        self._anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutBounce))
+        self._anim.finished.connect(self._al_aterrizar)
 
         self._colocar_en_esquina()
 
@@ -105,6 +148,10 @@ class Mascota(QWidget):
             raise FileNotFoundError(
                 "Faltan imágenes de la mascota:\n  " + "\n  ".join(faltan)
             )
+        for estado, nombre in ARCHIVOS_OPCIONALES.items():
+            ruta = ASSETS / nombre
+            if ruta.is_file():
+                rutas[estado] = ruta
 
         datos = {estado: _leer_lienzo(r) for estado, r in rutas.items()}
         tamanos = {estado: d[0] for estado, d in datos.items()}
@@ -131,6 +178,9 @@ class Mascota(QWidget):
             self._pixmaps[estado] = pm.scaledToHeight(
                 ALTO_MASCOTA, Qt.TransformationMode.SmoothTransformation
             )
+        for estado in ARCHIVOS_OPCIONALES:
+            self._pixmaps.setdefault(estado, self._pixmaps["reposo"])
+        self._imagenes = {e: pm.toImage() for e, pm in self._pixmaps.items()}
 
         ancho = self._pixmaps["reposo"].width()
         self._x_burbuja = ancho + COLA
@@ -187,6 +237,9 @@ class Mascota(QWidget):
         self._set_estado("pensando", "Pensando", ajuste="Pensando...")
         self._timer_puntos.start(400)
 
+    def escuchar(self, texto="Te escucho…"):
+        self._set_estado("escuchando", texto)
+
     def decir(self, texto, segundos=8):
         self._mostrar_temporal("respondiendo", texto, segundos)
 
@@ -201,13 +254,15 @@ class Mascota(QWidget):
         self._mostrar_temporal("error", texto, segundos)
 
     def modo_pasivo(self):
-        """Tras el login: la mascota ya no le quita el foco a la ventana activa."""
+        """Tras el login: ya no le quita el foco a la ventana activa y se puede
+        agarrar, arrastrar y hacer clic en ella."""
+        self._interactiva = True
         self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.show()
         self._colocar_en_esquina()
 
-    # ------------------------------------------------------------ internos
+    # ------------------------------------------------------------ estados
     def _mostrar_temporal(self, estado, texto, segundos):
         if len(texto) > MAX_CARACTERES:
             texto = texto[: MAX_CARACTERES - 1].rstrip() + "…"
@@ -248,12 +303,105 @@ class Mascota(QWidget):
         self._in_password.setPlaceholderText(f"Incorrecto, quedan {restantes}")
         self._in_password.setFocus()
 
+    # ------------------------------------------------------------ posición
+    def _zona(self):
+        pantalla = self.screen() or QGuiApplication.primaryScreen()
+        return pantalla.availableGeometry()
+
+    def _y_suelo(self):
+        zona = self._zona()
+        return zona.top() + zona.height() - self.height() - MARGEN
+
     def _colocar_en_esquina(self):
         zona = QGuiApplication.primaryScreen().availableGeometry()
         self.move(
             zona.left() + MARGEN,
             zona.top() + zona.height() - self.height() - MARGEN,
         )
+
+    # ------------------------------------------------------------ arrastre
+    def _pixel_alfa(self, punto):
+        imagen = self._imagenes[self._estado]
+        x = punto.x()
+        y = punto.y() - (self.height() - imagen.height())
+        if 0 <= x < imagen.width() and 0 <= y < imagen.height():
+            return y, imagen.pixelColor(x, y).alpha()
+        return -1, 0
+
+    def _en_personaje(self, punto):
+        return self._pixel_alfa(punto)[1] > UMBRAL_ALFA
+
+    def _en_orejas(self, punto):
+        y, alfa = self._pixel_alfa(punto)
+        return alfa > UMBRAL_ALFA and y < ZONA_OREJAS * ALTO_MASCOTA
+
+    def _en_el_aire(self):
+        return (
+            self._arrastrando
+            or self._anim.state() == QAbstractAnimation.State.Running
+        )
+
+    def _iniciar_arrastre(self):
+        self._anim.stop()
+        self._arrastrando = True
+        self._anclada = False
+        self._set_estado("agarrado")
+        self.interrumpida.emit()
+
+    def _soltar(self):
+        suelo = self._y_suelo()
+        if self._anclada:
+            self._mostrar_temporal("respondiendo", "¡Me quedo aquí!", 2)
+        elif self.y() >= suelo - TOLERANCIA_SUELO:
+            self.move(self.x(), suelo)
+            self._set_estado("reposo")
+        else:
+            self._caer(suelo)
+
+    def _caer(self, suelo):
+        distancia = suelo - self.y()
+        self._set_estado("caida")
+        self._anim.stop()
+        self._anim.setDuration(int(min(1500, 350 + distancia * 0.8)))
+        self._anim.setStartValue(self.pos())
+        self._anim.setEndValue(QPoint(self.x(), suelo))
+        self._anim.start()
+
+    def _al_aterrizar(self):
+        if self._estado == "caida" and not self._arrastrando and not self._anclada:
+            self._set_estado("reposo")
+
+    def _anclar(self):
+        """Clic derecho mientras la llevan o cae: se queda donde está."""
+        self._anclada = True
+        if self._anim.state() == QAbstractAnimation.State.Running:
+            self._anim.stop()
+            self._mostrar_temporal("respondiendo", "¡Me quedo aquí!", 2)
+
+    def _dejar_caer(self):
+        self._anclada = False
+        suelo = self._y_suelo()
+        if self.y() < suelo - TOLERANCIA_SUELO:
+            self._caer(suelo)
+
+    # ------------------------------------------------------------ menú
+    def _alternar_mic(self, activo):
+        self._mic_activo = activo
+        self.microfono_alternado.emit(activo)
+
+    def _mostrar_menu(self, posicion):
+        menu = QMenu(self)
+        if self._interactiva:
+            menu.addAction("Abrir chat", lambda: self.clic.emit())
+            if self._anclada:
+                menu.addAction("Dejar caer", self._dejar_caer)
+            mic = menu.addAction("Micrófono activado")
+            mic.setCheckable(True)
+            mic.setChecked(self._mic_activo)
+            mic.toggled.connect(self._alternar_mic)
+            menu.addSeparator()
+        menu.addAction("Salir", QApplication.quit)
+        menu.exec(posicion)
 
     # ------------------------------------------------------------ globo
     def _rect_login(self):
@@ -274,8 +422,6 @@ class Mascota(QWidget):
 
     def _geometria_burbuja(self):
         """Devuelve (rect del globo, fuente) o None si no hay globo."""
-        if self._estado == "reposo":
-            return None
         if self._estado == "login":
             return self._rect_login(), None
         if not self._texto:
@@ -329,7 +475,45 @@ class Mascota(QWidget):
         area = rect.adjusted(RELLENO, RELLENO, -RELLENO, -RELLENO)
         p.drawText(area, self._FLAGS, self._texto)
 
-    def contextMenuEvent(self, evento):
-        menu = QMenu(self)
-        menu.addAction("Salir", QApplication.quit)
-        menu.exec(evento.globalPos())
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            if not self._interactiva:
+                return
+            punto = e.position().toPoint()
+            self._press_global = e.globalPosition().toPoint()
+            self._press_ventana = self.pos()
+            self._press_en_orejas = self._en_orejas(punto)
+            self._press_en_cuerpo = self._en_personaje(punto)
+        elif e.button() == Qt.MouseButton.RightButton:
+            if self._en_el_aire():
+                self._anclar()
+            else:
+                self._menu_pendiente = True
+
+    def mouseMoveEvent(self, e):
+        if self._press_global is None:
+            return
+        if not (e.buttons() & Qt.MouseButton.LeftButton):
+            return
+        delta = e.globalPosition().toPoint() - self._press_global
+        if not self._arrastrando:
+            if not self._press_en_orejas:
+                return
+            if delta.manhattanLength() < UMBRAL_ARRASTRE:
+                return
+            self._iniciar_arrastre()
+        self.move(self._press_ventana + delta)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            if self._arrastrando:
+                self._arrastrando = False
+                self._soltar()
+            elif self._press_global is not None and self._press_en_cuerpo:
+                delta = e.globalPosition().toPoint() - self._press_global
+                if delta.manhattanLength() < UMBRAL_ARRASTRE:
+                    self.clic.emit()
+            self._press_global = None
+        elif e.button() == Qt.MouseButton.RightButton and self._menu_pendiente:
+            self._menu_pendiente = False
+            self._mostrar_menu(e.globalPosition().toPoint())

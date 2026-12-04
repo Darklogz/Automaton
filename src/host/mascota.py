@@ -91,6 +91,7 @@ class Mascota(QWidget):
     clic = Signal()                    # clic sobre el personaje (abrir chat)
     interrumpida = Signal()            # la agarraron: cancelar lo que esté haciendo
     microfono_alternado = Signal(bool)
+    voz_alternada = Signal(bool)
 
     _FLAGS = Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value
 
@@ -108,6 +109,7 @@ class Mascota(QWidget):
 
         self._interactiva = False
         self._mic_activo = True
+        self._voz_activa = True
         self._arrastrando = False
         self._anclada = False
         self._press_global = None
@@ -389,6 +391,10 @@ class Mascota(QWidget):
         self._mic_activo = activo
         self.microfono_alternado.emit(activo)
 
+    def _alternar_voz(self, activa):
+        self._voz_activa = activa
+        self.voz_alternada.emit(activa)
+
     def _mostrar_menu(self, posicion):
         menu = QMenu(self)
         if self._interactiva:
@@ -399,6 +405,10 @@ class Mascota(QWidget):
             mic.setCheckable(True)
             mic.setChecked(self._mic_activo)
             mic.toggled.connect(self._alternar_mic)
+            voz = menu.addAction("Voz activada")
+            voz.setCheckable(True)
+            voz.setChecked(self._voz_activa)
+            voz.toggled.connect(self._alternar_voz)
             menu.addSeparator()
         menu.addAction("Salir", QApplication.quit)
         menu.exec(posicion)
